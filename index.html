@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Risk Navigation – FINAL STABLE BUILD</title>
+
+  <script src="https://maps.googleapis.com/maps/api/js?key=AIzaSyD_SKk5GMoRlmPD0cLYDZJDvDAC_gCHQWo&libraries=places"></script>
+
+  <style>
+    body { margin: 0; font-family: Arial; }
+    #map { height: 100vh; width: 100%; }
+
+    #panel {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      background: white;
+      padding: 10px;
+      z-index: 10;
+      width: 360px;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.3);
+    }
+
+    #riskPanel {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: white;
+      padding: 10px;
+      z-index: 10;
+      width: 260px;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.3);
+      font-size: 14px;
+    }
+
+    input, button {
+      width: 100%;
+      padding: 6px;
+      margin-top: 6px;
+    }
+
+    .info { font-size: 14px; margin-top: 6px; }
+    .slider { width: 100%; }
+  </style>
+</head>
+
+<body>
+
+<div id="panel">
+  <b>Navigation Demo</b>
+
+  <input id="from" value="Peera Garhi Metro Station, Delhi"/>
+  <input id="to" value="Uttam Nagar, Delhi"/>
+
+  <button onclick="calculateRoute()">Get Route</button>
+  <button onclick="startDriving()">Start Driving</button>
+  <button onclick="stopDriving()">Stop Driving</button>
+  <button onclick="toggleWeather()" id="weatherBtn">Weather: ON</button>
+
+  <label>Speed: <span id="speedValue">40</span> km/h</label>
+  <input id="speedSlider" type="range" min="5" max="120" value="40" class="slider"/>
+
+  <div class="info" id="totalDist">Total Distance: -- km</div>
+  <div class="info" id="remainingDist">Remaining Distance: -- km</div>
+  <div class="info" id="eta">ETA: --</div>
+  <div class="info" id="status">Risk Score: --</div>
+</div>
+
+<div id="riskPanel">
+  <b>Risk Breakdown</b>
+  <div id="speedRisk">Speed Risk: --</div>
+  <div id="turnRisk">Turn Risk: --</div>
+  <div id="weatherRisk">Weather Risk: --</div>
+</div>
+
+<div id="map"></div>
+
+<script>
+let map, directionsService, directionsRenderer;
+const DELHI_CENTER = { lat: 28.6139, lng: 77.2090 };
+
+// ===== WEATHER STATE =====
+let weatherEnabled = true;
+let delhiWeatherCircle = null;
+let weatherRisk = 0;
+
+const WEATHER_API_KEY = "4b70237298a4d78f627b937a92bac331";
+
+
+let routePath = [];
+let segmentDistances = [];
+let totalRouteDistanceKm = 0;
+
+let carMarker = null;
+let currentSegment = 0;
+let segmentProgress = 0;
+let isDriving = false;
+let animFrame = null;
+let smoothedTurnRisk = 0;
+
+
+let lastBearing = null;
+
+/* ================= MAP INIT ================= */
+function initMap() {
+  map = new google.maps.Map(document.getElementById("map"), {
+    center: DELHI_CENTER,
+    zoom: 12
+  });
+
+  directionsService = new google.maps.DirectionsService();
+  directionsRenderer = new google.maps.DirectionsRenderer({
+    map,
+    polylineOptions: { strokeColor: "green", strokeWeight: 5 }
+  });
+
+  updateDelhiWeather();
+setInterval(updateDelhiWeather, 300000); // every 5 min
+
+}
+window.onload = initMap;
+
+/* ================= ROUTE ================= */
+function calculateRoute() {
+  stopDriving();
+  routePath = [];
+  segmentDistances = [];
+  totalRouteDistanceKm = 0;
+  currentSegment = 0;
+  segmentProgress = 0;
+  lastBearing = null;
+
+  directionsService.route({
+    origin: from.value,
+    destination: to.value,
+    travelMode: "DRIVING"
+  }, (res, status) => {
+    if (status !== "OK") return alert("Route failed");
+
+    directionsRenderer.setDirections(res);
+
+    const path = res.routes[0].overview_path;
+    routePath = path.map(p => ({ lat: p.lat(), lng: p.lng() }));
+
+    for (let i = 0; i < routePath.length - 1; i++) {
+      const d = hav(routePath[i], routePath[i + 1]);
+      segmentDistances.push(d);
+      totalRouteDistanceKm += d;
+    }
+
+    totalDist.innerText =
+      "Total Distance: " + totalRouteDistanceKm.toFixed(2) + " km";
+  });
+}
+
+/* ================= DRIVING ================= */
+function startDriving() {
+  if (!routePath.length) return alert("Generate route first");
+  smoothedTurnRisk = 0;   // ✅ ADD THIS LINE
+  lastBearing = null;     // ✅ (already correct, but keep it)
+
+  if (!carMarker) {
+    carMarker = new google.maps.Marker({
+      position: routePath[0],
+      map,
+      icon: createCarIcon(0)
+    });
+  }
+
+  isDriving = true;
+  animate();
+}
+
+function stopDriving() {
+  isDriving = false;
+  cancelAnimationFrame(animFrame);
+}
+
+function animate() {
+  if (!isDriving || currentSegment >= routePath.length - 1) return;
+
+  const speed = +speedSlider.value;
+  speedValue.innerText = speed;
+
+  segmentProgress += (speed / 3600) / segmentDistances[currentSegment] * 0.016;
+
+  if (segmentProgress >= 1) {
+    segmentProgress = 0;
+    currentSegment++;
+  }
+
+  const p1 = routePath[currentSegment];
+  const p2 = routePath[currentSegment + 1];
+
+  const lat = p1.lat + (p2.lat - p1.lat) * segmentProgress;
+  const lng = p1.lng + (p2.lng - p1.lng) * segmentProgress;
+
+  const currentBearing = bearing(p1, p2);
+
+  carMarker.setPosition({ lat, lng });
+  carMarker.setIcon(createCarIcon(currentBearing));
+
+  let remaining = 0;
+  for (let i = currentSegment; i < segmentDistances.length; i++) {
+    remaining += segmentDistances[i];
+  }
+
+  remainingDist.innerText =
+    "Remaining Distance: " + remaining.toFixed(2) + " km";
+
+  const etaSec = (remaining / speed) * 3600;
+  eta.innerText =
+    "ETA: " + Math.floor(etaSec / 60) + "m " + Math.floor(etaSec % 60) + "s";
+
+  updateRisk(currentBearing);
+  lastBearing = currentBearing;
+
+  animFrame = requestAnimationFrame(animate);
+}
+
+/* ================= RISK ================= */
+function updateRisk(currentBearing) {
+
+  const turnDistance = distanceToNextTurn();
+let anticipationRisk = 0;
+
+if (turnDistance <= 500) {
+  const factor = 1 - turnDistance / 500; // 0 → 1
+  anticipationRisk = factor * 20;
+}
+
+
+
+  let turnRisk = 0;
+
+  if (lastBearing !== null) {
+    let diff = Math.abs(currentBearing - lastBearing);
+    diff = diff > 180 ? 360 - diff : diff;
+    const rawTurnRisk = Math.min(diff * 0.8, 20);
+    const combinedTurnRisk = Math.max(rawTurnRisk, anticipationRisk);
+
+
+// smoothing: increase fast, decrease slow
+if (combinedTurnRisk > smoothedTurnRisk) {
+  smoothedTurnRisk += (combinedTurnRisk - smoothedTurnRisk) * 0.15;
+} else {
+  smoothedTurnRisk *= 0.97;
+}
+
+
+turnRisk = smoothedTurnRisk;
+
+  }
+
+  const speed = +speedSlider.value;
+  const speedRisk = speed < 40 ? 4 : speed < 60 ? 8 : speed < 80 ? 14 : 20;
+
+  document.getElementById("speedRisk").innerText =
+    "Speed Risk: " + speedRisk;
+  document.getElementById("turnRisk").innerText =
+    "Turn Risk: " + turnRisk.toFixed(0);
+  document.getElementById("weatherRisk").innerText =
+  "Weather Risk: " + weatherRisk;
+
+
+  const total = Math.min(speedRisk + turnRisk + weatherRisk, 100);
+  status.innerText = "Risk Score: " + total.toFixed(0) + " / 100";
+}
+
+/* ================= ICON ================= */
+function createCarIcon(rotation) {
+  return {
+    path: google.maps.SymbolPath.FORWARD_CLOSED_ARROW,
+    scale: 5,
+    rotation: rotation,
+    fillColor: "black",
+    fillOpacity: 1,
+    strokeWeight: 1
+  };
+}
+
+/* ================= HELPERS ================= */
+function hav(a, b) {
+  const R = 6371;
+  const dLat = (b.lat - a.lat) * Math.PI / 180;
+  const dLon = (b.lng - a.lng) * Math.PI / 180;
+  return 2 * R * Math.asin(Math.sqrt(
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(a.lat * Math.PI / 180) *
+    Math.cos(b.lat * Math.PI / 180) *
+    Math.sin(dLon / 2) ** 2
+  ));
+}
+
+function bearing(a, b) {
+  const y = Math.sin((b.lng - a.lng) * Math.PI / 180) * Math.cos(b.lat * Math.PI / 180);
+  const x = Math.cos(a.lat * Math.PI / 180) * Math.sin(b.lat * Math.PI / 180) -
+            Math.sin(a.lat * Math.PI / 180) * Math.cos(b.lat * Math.PI / 180) *
+            Math.cos((b.lng - a.lng) * Math.PI / 180);
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
+
+function getWeatherColor(condition) {
+  condition = condition.toLowerCase();
+
+  if (condition.includes("clear")) return "#2ecc71";
+  if (condition.includes("cloud")) return "#f1c40f";
+  if (condition.includes("rain") || condition.includes("drizzle")) return "#e67e22";
+  if (condition.includes("fog") || condition.includes("mist") || condition.includes("haze")) return "#e74c3c";
+  if (condition.includes("storm") || condition.includes("thunder")) return "#c0392b";
+  if (condition.includes("smoke") || condition.includes("dust") || condition.includes("sand")) return "#d35400";
+
+  return "#95a5a6"; // fallback
+}
+
+
+async function updateDelhiWeather() {
+  if (!weatherEnabled) return;
+
+  try {
+    const url = `https://api.openweathermap.org/data/2.5/weather?lat=${DELHI_CENTER.lat}&lon=${DELHI_CENTER.lng}&appid=${WEATHER_API_KEY}`;
+    const data = await (await fetch(url)).json();
+    if (!data.weather || !data.weather[0]) return;
+
+    const condition = data.weather[0].main.toLowerCase();
+
+    // ===== Weather → Risk mapping (0–20) =====
+    if (condition.includes("clear")) weatherRisk = 2;
+else if (condition.includes("cloud")) weatherRisk = 6;
+else if (condition.includes("rain") || condition.includes("drizzle")) weatherRisk = 12;
+else if (condition.includes("fog") || condition.includes("mist") || condition.includes("haze")) weatherRisk = 16;
+else if (condition.includes("storm") || condition.includes("thunder")) weatherRisk = 20;
+else if (condition.includes("smoke") || condition.includes("dust") || condition.includes("sand")) weatherRisk = 14;
+else weatherRisk = 4; // unknown but not zero
+
+    // UI update
+    document.getElementById("weatherRisk").innerText =
+      "Weather Risk: " + weatherRisk;
+
+    // Remove old circle
+    if (delhiWeatherCircle) {
+      delhiWeatherCircle.setMap(null);
+    }
+
+    // Draw new Delhi circle
+    delhiWeatherCircle = new google.maps.Circle({
+      map,
+      center: DELHI_CENTER,
+      radius: 22000, // Delhi only
+      fillColor: getWeatherColor(condition),
+      fillOpacity: 0.25,
+      strokeWeight: 1
+    });
+
+  } catch (e) {
+    console.log("Weather fetch failed");
+    
+  }
+}
+
+
+function toggleWeather() {
+  weatherEnabled = !weatherEnabled;
+
+  const btn = document.getElementById("weatherBtn");
+  btn.innerText = weatherEnabled ? "Weather: ON" : "Weather: OFF";
+
+  if (!weatherEnabled && delhiWeatherCircle) {
+    delhiWeatherCircle.setMap(null);
+  }
+
+  if (weatherEnabled) {
+    updateDelhiWeather();
+  }
+}
+
+
+
+function distanceToNextTurn() {
+  if (!routePath.length || currentSegment >= routePath.length - 2) return Infinity;
+
+  const current = routePath[currentSegment];
+  let minDist = Infinity;
+
+  for (let i = currentSegment + 1; i < routePath.length - 1; i++) {
+    const angle = Math.abs(
+      bearing(routePath[i - 1], routePath[i]) -
+      bearing(routePath[i], routePath[i + 1])
+    );
+
+    const normAngle = angle > 180 ? 360 - angle : angle;
+
+    // sharp turn threshold
+    if (normAngle >= 45) {
+      const d = hav(current, routePath[i]) * 1000; // meters
+      minDist = d;
+      break;
+    }
+  }
+
+  return minDist;
+}
+
+
+
+</script>
+
+</body>
+</html>
